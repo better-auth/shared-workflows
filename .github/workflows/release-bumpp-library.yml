@@ -15,6 +15,10 @@ on:
         description: File containing the Node.js version
         default: .nvmrc
         type: string
+      stage:
+        description: Stage packages with npm stage publish for a maintainer to approve on npm
+        default: false
+        type: boolean
 permissions: {}
 
 jobs:
@@ -234,14 +238,20 @@ jobs:
         env:
           NPM_TAG: ${{ needs.build.outputs.npm_tag }}
           PACKAGES_DIR: ${{ runner.temp }}/packages
+          STAGE: ${{ inputs.stage }}
         run: |
+          PUBLISH=(npm publish)
+          if [[ "$STAGE" == "true" ]]; then
+            PUBLISH=(npm stage publish)
+          fi
+
           while read -r SPEC TARBALL; do
             if [[ -n "$(npm view "$SPEC" version 2>/dev/null)" ]]; then
               echo "$SPEC is already published."
               continue
             fi
 
-            npm publish "$PACKAGES_DIR/$TARBALL" --access public --provenance --ignore-scripts --tag "$NPM_TAG"
+            "${PUBLISH[@]}" "$PACKAGES_DIR/$TARBALL" --access public --provenance --ignore-scripts --tag "$NPM_TAG"
           done < "$PACKAGES_DIR/order.txt"
 
   # Tags only after npm has the release, so a failed publish leaves no tag behind.
