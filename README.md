@@ -68,6 +68,14 @@ jobs:
       version-file: packages/example-library/package.json
 ```
 
+Set `stage: true` to publish with `npm stage publish`. Nothing reaches npm users until a maintainer approves each staged version with 2FA, on npmjs.com or with `npm stage approve`. The tag and GitHub release are created when the packages are staged, before approval. Restrict the trusted publisher to staged publishing once the repository uses this.
+
+```yaml
+with:
+  version-file: packages/example-library/package.json
+  stage: true
+```
+
 ## `lint-github-actions.yml`
 
 Validates GitHub Actions workflows with actionlint and ShellCheck.
