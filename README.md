@@ -41,7 +41,9 @@ It must also use pnpm, provide a `build` script and `.nvmrc`, and configure npm 
 
 For a maintenance branch, use the branch name and its npm tag instead, such as `v1.3.x` and `release-1.3`.
 
-Call the workflow from the package repository and pin it to a full commit SHA:
+The `build` job installs, builds and packs without write access. The `publish` job holds the OIDC token and only publishes those tarballs with Node.js 24. The `release` job tags the merge commit and creates the GitHub release after npm has the packages.
+
+Call the workflow from the package repository and pin it to a full commit SHA. Queue the calling workflow so each release sees the previous release's tag:
 
 ```yaml
 name: Release
@@ -51,6 +53,10 @@ on:
     types: [closed]
 
 permissions: {}
+
+concurrency:
+  group: release
+  queue: max
 
 jobs:
   release:

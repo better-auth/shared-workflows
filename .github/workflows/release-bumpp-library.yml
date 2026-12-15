@@ -17,26 +17,10 @@ on:
         type: string
 permissions: {}
 
-# Release runs hold the per-repository lock for the whole run, so release notes
-# are generated only after earlier releases have created their tags. Other runs
-# use a unique group and never wait for it.
-concurrency:
-  group: >-
-    ${{
-      github.event_name == 'pull_request' &&
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release/') &&
-      format('{0}-npm-release', github.repository) ||
-      format('{0}-npm-release-skip-{1}', github.repository, github.run_id)
-    }}
-  queue: max
-
 jobs:
-  # Runs third-party changelog tooling away from the npm OIDC token, the write
-  # token, and the build output. Only the note text leaves this job.
-  changelog:
+  # Installs, builds and packs without write access or an OIDC token, so
+  # dependency code never runs next to publish credentials.
+  build:
     if: >-
       github.event_name == 'pull_request' &&
       github.event.action == 'closed' &&
@@ -46,6 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      npm_tag: ${{ steps.release.outputs.npm_tag }}
+      packages_artifact_id: ${{ steps.packages.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,60 +45,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: ${{ inputs.node-version-file }}
-
-      # The release job rejects the run unless the PR branch is release/<tag>
-      # for the version it publishes, so these notes always match that tag.
-      - name: Generate release notes
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          RELEASE_PR_BRANCH: ${{ github.event.pull_request.head.ref }}
-          RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        run: |
-          RELEASE_TAG=${RELEASE_PR_BRANCH#release/}
-
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(next|canary|beta|rc)(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "::error::Unsupported release branch: $RELEASE_PR_BRANCH"
-            exit 1
-          fi
-
-          git tag --force "$RELEASE_TAG" "$RELEASE_SHA"
-          pnpm dlx changelogithub@15.0.5 --to "$RELEASE_TAG" --output "$RUNNER_TEMP/release-notes.md"
-
-      - name: Upload release notes
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-notes.md
-          path: ${{ runner.temp }}/release-notes.md
-          archive: false
-          if-no-files-found: error
-          overwrite: true
-
-  release:
-    needs: changelog
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: write
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: ${{ inputs.node-version-file }}
-          registry-url: https://registry.npmjs.org
 
       - run: pnpm install --frozen-lockfile
 
@@ -167,10 +100,8 @@ jobs:
 
           if [[ "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(next|canary|beta|rc)(\.[0-9A-Za-z-]+)*$ ]]; then
             NPM_TAG=${BASH_REMATCH[1]}
-            PRERELEASE=true
           elif [[ "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             NPM_TAG="$STABLE_NPM_TAG"
-            PRERELEASE=false
           else
             echo "::error::Unsupported release version: $PACKAGE_VERSION"
             exit 1
@@ -180,107 +111,198 @@ jobs:
             echo "version=$PACKAGE_VERSION"
             echo "tag=$TAG"
             echo "npm_tag=$NPM_TAG"
-            echo "prerelease=$PRERELEASE"
           } >> "$GITHUB_OUTPUT"
           echo "Releasing $TAG from $RELEASE_BRANCH with npm tag $NPM_TAG"
+
+      # Fail before publishing, not after, when the tag already names another commit.
+      - name: Check release tag
+        env:
+          RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          TAG_SHA=$(git rev-parse --quiet --verify "refs/tags/$RELEASE_TAG^{commit}" || true)
+
+          if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$RELEASE_SHA" ]]; then
+            echo "::error::$RELEASE_TAG already points to $TAG_SHA."
+            exit 1
+          fi
 
       - name: Build
         run: pnpm build
 
-      - name: Download release notes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes.md
-          path: ${{ runner.temp }}/release-notes
-          skip-decompress: true
+      - name: Pack packages
+        env:
+          PACKAGES_DIR: ${{ runner.temp }}/packages
+        run: |
+          pnpm --recursive pack --pack-destination "$PACKAGES_DIR" --json > "$RUNNER_TEMP/pack.json"
 
-      # Check the notes and release lookup first. A tag left by a failed
-      # release can change where the next changelog starts.
+          node --input-type=module <<'EOF'
+            import { readFileSync, rmSync, writeFileSync } from "node:fs";
+            import { basename, join } from "node:path";
+
+            // pnpm prints one object for a single project, else an array in dependency order.
+            const packed = [JSON.parse(readFileSync(join(process.env.RUNNER_TEMP, "pack.json"), "utf8"))].flat();
+            const lines = [];
+            for (const { manifest, filename } of packed) {
+              if (manifest.private) {
+                rmSync(filename);
+                continue;
+              }
+              lines.push(`${manifest.name}@${manifest.version} ${basename(filename)}`);
+            }
+
+            if (lines.length === 0) {
+              throw new Error("No public packages to publish");
+            }
+            writeFileSync(join(process.env.PACKAGES_DIR, "order.txt"), `${lines.join("\n")}\n`);
+          EOF
+
+      - id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # changelogithub comes from pnpm dlx without a lockfile, so it runs apart from
+  # the packed tarballs. Only the note text leaves this job.
+  notes:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
+
+      # The build job checked that the branch is release/<tag> for the packed version.
+      - name: Generate release notes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          RELEASE_TAG=${RELEASE_PR_BRANCH#release/}
+          git tag --force "$RELEASE_TAG" "$RELEASE_SHA"
+          pnpm dlx changelogithub@15.0.5 --to "$RELEASE_TAG" --output "$RUNNER_TEMP/release-notes.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Holds the OIDC token, so it runs no repository or dependency code: it only
+  # publishes the tarballs the build job packed.
+  publish:
+    needs: build
+    concurrency:
+      group: ${{ github.repository }}-npm-publish
+      queue: max
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      # By ID, so an artifact another job uploads under the same name is refused.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.packages_artifact_id }}
+          path: ${{ runner.temp }}/packages
+
+      # Skipping published versions lets a failed run be retried.
+      - name: Publish packages to npm
+        env:
+          NPM_TAG: ${{ needs.build.outputs.npm_tag }}
+          PACKAGES_DIR: ${{ runner.temp }}/packages
+        run: |
+          while read -r SPEC TARBALL; do
+            if [[ -n "$(npm view "$SPEC" version 2>/dev/null)" ]]; then
+              echo "$SPEC is already published."
+              continue
+            fi
+
+            npm publish "$PACKAGES_DIR/$TARBALL" --access public --provenance --ignore-scripts --tag "$NPM_TAG"
+          done < "$PACKAGES_DIR/order.txt"
+
+  # Tags only after npm has the release, so a failed publish leaves no tag behind.
+  release:
+    needs: [notes, publish]
+    concurrency:
+      group: ${{ github.repository }}-github-release
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}
+
       - name: Create GitHub release
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
-          RELEASE_PRERELEASE: ${{ steps.release.outputs.prerelease }}
+          RELEASE_PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         with:
           script: |
-            const { readFile, readdir } = require("node:fs/promises");
+            const { readFile } = require("node:fs/promises");
             const { join } = require("node:path");
-            const tag = process.env.RELEASE_TAG;
-            const sha = process.env.RELEASE_SHA;
-            const directory = join(process.env.RUNNER_TEMP, "release-notes");
-            const files = await readdir(directory, { withFileTypes: true });
-            if (files.length !== 1 || !files[0].isFile()) {
-              core.setFailed("Expected one release notes file.");
-              return;
-            }
-
-            const body = await readFile(join(directory, files[0].name), "utf8");
-            if (body.trim().length === 0) {
-              core.setFailed("Release notes are missing.");
-              return;
-            }
 
             const { owner, repo } = context.repo;
+            const sha = process.env.RELEASE_SHA;
+            // The build job checked that the branch is release/<tag> for the packed version.
+            const tag = process.env.RELEASE_PR_BRANCH.replace(/^release\//, "");
+            const notFound = (error) => {
+              if (error.status !== 404) throw error;
+              return null;
+            };
+
+            const ref = await github.rest.git.getRef({ owner, repo, ref: `tags/${tag}` }).catch(notFound);
+            if (ref && ref.data.object.sha !== sha) {
+              core.setFailed(`${tag} already points to ${ref.data.object.sha}.`);
+              return;
+            }
+
             const release = {
               owner,
               repo,
               tag_name: tag,
               name: tag,
-              body,
-              draft: false,
-              prerelease: process.env.RELEASE_PRERELEASE === "true",
+              body: await readFile(join(process.env.RUNNER_TEMP, "release-notes.md"), "utf8"),
+              prerelease: tag.includes("-"),
             };
 
-            let existing;
-            try {
-              ({ data: existing } = await github.rest.repos.getReleaseByTag({
-                owner,
-                repo,
-                tag,
-              }));
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-
-            const ref = `tags/${tag}`;
-
-            try {
-              const { data } = await github.rest.git.getRef({
-                owner,
-                repo,
-                ref,
-              });
-
-              if (data.object.sha !== sha) {
-                core.setFailed(`${tag} already points to ${data.object.sha}.`);
-                return;
-              }
-
-              core.info(`${tag} already points to ${sha}.`);
-            } catch (error) {
-              if (error.status !== 404) throw error;
-
-              await github.rest.git.createRef({
-                owner,
-                repo,
-                ref: `refs/${ref}`,
-                sha,
-              });
-            }
-
+            const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag }).catch(notFound);
             if (existing) {
-              const { data } = await github.rest.repos.updateRelease({ ...release, release_id: existing.id });
-              core.info(`Updated release ${data.html_url}`);
-            } else {
-              const { data } = await github.rest.repos.createRelease({
+              await github.rest.repos.updateRelease({
                 ...release,
-                target_commitish: sha,
+                release_id: existing.data.id,
               });
-              core.info(`Created release ${data.html_url}`);
+              return;
             }
 
-      - name: Publish packages to npm
-        env:
-          NPM_TAG: ${{ steps.release.outputs.npm_tag }}
-        run: pnpm -r publish --provenance --access public --no-git-checks --tag "$NPM_TAG"
+            await github.rest.repos.createRelease({
+              ...release,
+              target_commitish: sha,
+            });
